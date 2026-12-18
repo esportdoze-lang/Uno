@@ -1,0 +1,156 @@
+name: Build EffectCraft Android APK
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main, master]
+    paths:
+      - '*.zip'
+      - '**/*.zip'
+      - '.github/workflows/build.yml'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: effectcraft-android-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  RUSTFLAGS: -C debuginfo=0
+
+jobs:
+  build-apk:
+    name: Unpack source and build Android APK
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    steps:
+      - name: Checkout repository (contains the uploaded ZIP)
+        uses: actions/checkout@v4
+
+      - name: Extract EffectCraft source ZIP
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/effectcraft-source"
+
+          # Prefer a specifically named source archive; otherwise use the only
+          # ZIP in the repository root. This avoids accidentally extracting
+          # unrelated ZIP files from subfolders.
+          archive=""
+          if [[ -f "$GITHUB_WORKSPACE/EffectCraft-Complete-New-Interface.zip" ]]; then
+            archive="$GITHUB_WORKSPACE/EffectCraft-Complete-New-Interface.zip"
+          else
+            mapfile -t archives < <(find "$GITHUB_WORKSPACE" -maxdepth 1 -type f -iname '*.zip' -print | sort)
+            if [[ ${#archives[@]} -eq 1 ]]; then
+              archive="${archives[0]}"
+            elif [[ ${#archives[@]} -eq 0 ]]; then
+              echo "No source ZIP found in the repository root. Upload EffectCraft-Complete-New-Interface.zip to the root of the repository." >&2
+              exit 1
+            else
+              printf 'Found multiple ZIP files in repository root:\n' >&2
+              printf ' - %s\n' "${archives[@]}" >&2
+              echo "Keep only the EffectCraft source ZIP in the repository root, or rename the intended archive to EffectCraft-Complete-New-Interface.zip." >&2
+              exit 1
+            fi
+          fi
+
+          echo "Extracting: $archive"
+          python3 - "$archive" "$RUNNER_TEMP/effectcraft-source" <<'PY'
+          import pathlib, sys, zipfile
+          archive = pathlib.Path(sys.argv[1])
+          destination = pathlib.Path(sys.argv[2]).resolve()
+          with zipfile.ZipFile(archive) as zf:
+              for member in zf.infolist():
+                  target = (destination / member.filename).resolve()
+                  if target != destination and destination not in target.parents:
+                      raise SystemExit(f"Unsafe ZIP entry: {member.filename}")
+              zf.extractall(destination)
+          PY
+
+          # Locate the project by its Android Capacitor config, then verify
+          # the matching workspace root instead of assuming a fixed ZIP layout.
+          config="$(find "$RUNNER_TEMP/effectcraft-source" -type f -path '*/apps/effectcraft-android/capacitor.config.ts' -print -quit)"
+          if [[ -z "$config" ]]; then
+            echo "Could not find apps/effectcraft-android/capacitor.config.ts inside the ZIP." >&2
+            exit 1
+          fi
+          source_root="$(dirname "$(dirname "$(dirname "$config")")")"
+          if [[ ! -f "$source_root/Cargo.toml" ]]; then
+            echo "Found the Android app, but its parent project has no Cargo.toml: $source_root" >&2
+            exit 1
+          fi
+
+          echo "Using project root: $source_root"
+          # Copy source files, including hidden files, into the checked-out workspace.
+          cp -a "$source_root"/. "$GITHUB_WORKSPACE"/
+
+          test -f "$GITHUB_WORKSPACE/Cargo.toml"
+          test -f "$GITHUB_WORKSPACE/apps/effectcraft-android/package.json"
+          test -f "$GITHUB_WORKSPACE/apps/effectcraft-android/capacitor.config.ts"
+
+      - name: Set up Java 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v4
+        with:
+          packages: platform-tools
+
+      - name: Install required Android platform packages
+        shell: bash
+        run: |
+          set -euo pipefail
+          yes | sdkmanager --licenses >/dev/null || true
+          sdkmanager --install "platform-tools" "platforms;android-35" "build-tools;35.0.0"
+
+      - name: Install stable Rust and WebAssembly target
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+
+      - name: Cache Rust dependencies and build output
+        uses: Swatinem/rust-cache@v2
+
+      - name: Install wasm-bindgen CLI
+        run: cargo install wasm-bindgen-cli --version 0.2.129 --locked
+
+      - name: Build EffectCraft WebAssembly app
+        run: cargo xtask web
+
+      - name: Set up Node.js 20
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: Install Capacitor dependencies
+        working-directory: apps/effectcraft-android
+        run: npm install --no-audit --no-fund
+
+      - name: Generate Android wrapper if missing
+        working-directory: apps/effectcraft-android
+        shell: bash
+        run: |
+          if [[ ! -d android ]]; then
+            npx cap add android
+          fi
+
+      - name: Sync web app into Android project
+        working-directory: apps/effectcraft-android
+        run: npx cap sync android
+
+      - name: Build debug APK
+        working-directory: apps/effectcraft-android/android
+        run: ./gradlew assembleDebug --no-daemon
+
+      - name: Upload installable APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: EffectCraft-Android-APK
+          path: apps/effectcraft-android/android/app/build/outputs/apk/debug/app-debug.apk
+          if-no-files-found: error
+          retention-days: 30
